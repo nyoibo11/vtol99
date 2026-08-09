@@ -9,7 +9,9 @@ Spawns 4 independent processes:
 
 Requires Python 3.13+
 """
+from __future__ import annotations
 import multiprocessing
+
 import logging
 import signal
 import sys
