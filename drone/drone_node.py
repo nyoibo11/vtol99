@@ -2,102 +2,192 @@ from __future__ import annotations
 import time
 import multiprocessing
 import logging
-from pymavlink import mavutil
 from config.config import Config
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+# ── Lazy import pymavlink so missing `serial` is caught gracefully ─────────────
+try:
+    from pymavlink import mavutil
+    _MAVLINK_AVAILABLE = True
+except ImportError as _e:
+    logger.error(f"pymavlink import failed: {_e}. Install: pip install pymavlink pyserial")
+    _MAVLINK_AVAILABLE = False
+
+
 class DroneNode:
     """
-    DroneNode runs in a separate process or thread.
-    It manages the MAVLink connection to the PX4 flight controller.
-    """
-    def __init__(self, command_queue: multiprocessing.Queue, telemetry_queue: multiprocessing.Queue, stop_event: multiprocessing.Event | None = None):
-        self.command_queue = command_queue
-        self.telemetry_queue = telemetry_queue
-        self.master = None
-        self.running = False
-        self.stop_event = stop_event
+    DroneNode manages the MAVLink connection to the PX4 flight controller.
+    Runs in a dedicated process.
 
-    def connect(self):
-        logger.info(f"Connecting to PX4 on {Config.MAVLINK_CONNECTION_STRING} at {Config.MAVLINK_BAUDRATE} baud...")
-        self.master = mavutil.mavlink_connection(
-            Config.MAVLINK_CONNECTION_STRING, 
-            baud=Config.MAVLINK_BAUDRATE
+    If the serial port is unavailable (e.g. PX4 not connected) the node
+    waits and retries rather than crashing the process, so main.py does not
+    spam error messages.
+    """
+
+    RECONNECT_DELAY = 5.0   # seconds between reconnect attempts
+    HEARTBEAT_TIMEOUT = 10  # seconds to wait for initial heartbeat
+
+    def __init__(
+        self,
+        command_queue: multiprocessing.Queue,
+        telemetry_queue: multiprocessing.Queue,
+        stop_event: multiprocessing.Event | None = None,
+    ):
+        self.command_queue  = command_queue
+        self.telemetry_queue = telemetry_queue
+        self.stop_event     = stop_event
+        self.master         = None
+        self.connected      = False
+
+    # ── Connection ─────────────────────────────────────────────────────────────
+    def connect(self) -> bool:
+        """Attempt to connect to PX4. Returns True on success, False on failure."""
+        if not _MAVLINK_AVAILABLE:
+            return False
+
+        logger.info(
+            f"Connecting to PX4 on {Config.MAVLINK_CONNECTION_STRING} "
+            f"at {Config.MAVLINK_BAUDRATE} baud…"
         )
-        self.master.wait_heartbeat()
-        logger.info(f"Heartbeat received from system (system %u component %u)" % 
-              (self.master.target_system, self.master.target_component))
-        
+        try:
+            self.master = mavutil.mavlink_connection(
+                Config.MAVLINK_CONNECTION_STRING,
+                baud=Config.MAVLINK_BAUDRATE,
+            )
+            # wait_heartbeat blocks; use a timeout so we don't hang forever
+            self.master.wait_heartbeat(timeout=self.HEARTBEAT_TIMEOUT)
+            logger.info(
+                "Heartbeat received from system=%u component=%u",
+                self.master.target_system,
+                self.master.target_component,
+            )
+            self.connected = True
+            return True
+        except Exception as exc:
+            logger.warning(f"PX4 connection failed: {exc}")
+            if self.master:
+                try:
+                    self.master.close()
+                except Exception:
+                    pass
+            self.master    = None
+            self.connected = False
+            return False
+
+    # ── Telemetry ──────────────────────────────────────────────────────────────
     def read_telemetry(self):
-        msg = self.master.recv_match(type=['GLOBAL_POSITION_INT', 'ATTITUDE', 'BATTERY_STATUS'], blocking=False)
+        if not self.master:
+            return
+        try:
+            msg = self.master.recv_match(
+                type=["GLOBAL_POSITION_INT", "ATTITUDE", "BATTERY_STATUS"],
+                blocking=False,
+            )
+        except Exception as exc:
+            logger.warning(f"MAVLink recv error: {exc}")
+            self.connected = False
+            return
+
         if not msg:
             return
 
-        telemetry_data = {}
-        if msg.get_type() == 'GLOBAL_POSITION_INT':
-            telemetry_data['lat'] = msg.lat / 1e7
-            telemetry_data['lon'] = msg.lon / 1e7
-            telemetry_data['alt'] = msg.alt / 1000.0  # mm to meters
-        elif msg.get_type() == 'BATTERY_STATUS':
-            telemetry_data['battery'] = msg.voltages[0] / 1000.0 # mV to V
-        elif msg.get_type() == 'ATTITUDE':
-            telemetry_data['roll'] = msg.roll
-            telemetry_data['pitch'] = msg.pitch
-            telemetry_data['yaw'] = msg.yaw
+        data: dict = {}
+        mtype = msg.get_type()
+        if mtype == "GLOBAL_POSITION_INT":
+            data["lat"] = msg.lat / 1e7
+            data["lon"] = msg.lon / 1e7
+            data["alt"] = msg.alt / 1000.0       # mm → m
+        elif mtype == "BATTERY_STATUS":
+            # voltages[0] is in mV; 65535 = invalid
+            v = msg.voltages[0]
+            if v != 65535:
+                data["battery"] = v / 1000.0     # mV → V
+        elif mtype == "ATTITUDE":
+            data["roll"]  = msg.roll
+            data["pitch"] = msg.pitch
+            data["yaw"]   = msg.yaw
 
-        if telemetry_data and not self.telemetry_queue.full():
-            # Update telemetry to the rest of the system
-            self.telemetry_queue.put(telemetry_data)
+        if data and not self.telemetry_queue.full():
+            self.telemetry_queue.put(data)
 
+    # ── Commands ───────────────────────────────────────────────────────────────
     def handle_commands(self):
-        if self.command_queue.empty():
+        if self.command_queue.empty() or not self.master:
             return
-            
-        cmd = self.command_queue.get()
-        logger.info(f"Drone Node received command: {cmd}")
-        
-        # Parse command and send via PyMAVLink (PX4 compatible)
-        action = cmd.get('action')
-        if action == 'ARM':
-            # PX4 uses MAV_CMD_COMPONENT_ARM_DISARM, not arducopter_arm()
-            self.master.mav.command_long_send(
-                self.master.target_system, self.master.target_component,
-                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
-                1, 0, 0, 0, 0, 0, 0)  # param1=1 = ARM
-        elif action == 'DISARM':
-            self.master.mav.command_long_send(
-                self.master.target_system, self.master.target_component,
-                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
-                0, 0, 0, 0, 0, 0, 0)  # param1=0 = DISARM
-        elif action == 'TAKEOFF':
-            altitude = cmd.get('altitude', Config.TAKEOFF_ALTITUDE)
-            self.master.mav.command_long_send(
-                self.master.target_system, self.master.target_component,
-                mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, 0, altitude)
-        elif action == 'LAND':
-            self.master.mav.command_long_send(
-                self.master.target_system, self.master.target_component,
-                mavutil.mavlink.MAV_CMD_NAV_LAND, 0, 0, 0, 0, 0, 0, 0, 0)
-        # Add more waypoint/velocity commands here as needed
 
-    def run(self):
-        self.running = True
+        cmd    = self.command_queue.get_nowait()
+        action = cmd.get("action", "")
+        logger.info(f"Drone command received: {cmd}")
+
         try:
-            self.connect()
-        except Exception as e:
-            logger.error(f"Failed to connect to PX4: {e}")
-            return
+            if action == "ARM":
+                self.master.mav.command_long_send(
+                    self.master.target_system, self.master.target_component,
+                    mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+                    1, 0, 0, 0, 0, 0, 0,
+                )
+            elif action == "DISARM":
+                self.master.mav.command_long_send(
+                    self.master.target_system, self.master.target_component,
+                    mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+                    0, 0, 0, 0, 0, 0, 0,
+                )
+            elif action == "TAKEOFF":
+                altitude = cmd.get("altitude", Config.TAKEOFF_ALTITUDE)
+                self.master.mav.command_long_send(
+                    self.master.target_system, self.master.target_component,
+                    mavutil.mavlink.MAV_CMD_NAV_TAKEOFF, 0,
+                    0, 0, 0, 0, 0, 0, altitude,
+                )
+            elif action == "LAND":
+                self.master.mav.command_long_send(
+                    self.master.target_system, self.master.target_component,
+                    mavutil.mavlink.MAV_CMD_NAV_LAND, 0,
+                    0, 0, 0, 0, 0, 0, 0,
+                )
+            else:
+                logger.warning(f"Unknown command action: {action}")
+        except Exception as exc:
+            logger.error(f"Failed to send MAVLink command: {exc}")
 
-        while self.running:
+    # ── Main loop ──────────────────────────────────────────────────────────────
+    def run(self):
+        logger.info("DroneNode started. Will retry connection every "
+                    f"{self.RECONNECT_DELAY}s if PX4 is unavailable.")
+
+        while True:
+            # ── Stop signal check ──────────────────────────────────────────
             if self.stop_event and self.stop_event.is_set():
-                logger.info("Drone Node received stop signal. Exiting.")
+                logger.info("DroneNode received stop signal. Exiting.")
                 break
+
+            # ── Try to connect if not connected ────────────────────────────
+            if not self.connected:
+                success = self.connect()
+                if not success:
+                    logger.info(
+                        f"PX4 unavailable — retrying in {self.RECONNECT_DELAY}s…"
+                    )
+                    # Sleep in small chunks so stop_event is checked promptly
+                    deadline = time.monotonic() + self.RECONNECT_DELAY
+                    while time.monotonic() < deadline:
+                        if self.stop_event and self.stop_event.is_set():
+                            return
+                        time.sleep(0.5)
+                    continue
+
+            # ── Normal operation ───────────────────────────────────────────
             self.read_telemetry()
             self.handle_commands()
-            time.sleep(0.01)  # 100Hz max loop rate
+            time.sleep(0.01)   # ~100 Hz
 
-def run_drone_node(command_queue: multiprocessing.Queue, telemetry_queue: multiprocessing.Queue, stop_event: multiprocessing.Event | None = None):
+
+def run_drone_node(
+    command_queue: multiprocessing.Queue,
+    telemetry_queue: multiprocessing.Queue,
+    stop_event: multiprocessing.Event | None = None,
+):
     node = DroneNode(command_queue, telemetry_queue, stop_event)
     node.run()

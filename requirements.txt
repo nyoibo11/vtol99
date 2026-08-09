@@ -19,6 +19,7 @@ aiortc==1.15.0
 
 # --- Drone Flight Controller (PX4 via MAVLink, pure Python) ---
 pymavlink>=2.4.41
+pyserial>=3.5          # required by pymavlink for serial/USB connections
 
 # --- Vision (headless = no GUI deps, Python 3.13 wheel available) ---
 opencv-python-headless>=4.10.0.84

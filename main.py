@@ -110,9 +110,13 @@ def main():
     # Keep main process alive and monitor children
     while True:
         for p in processes:
-            if not p.is_alive() and not p.daemon:
-                logger.error(f"  ✗ Process {p.name} died unexpectedly (exitcode: {p.exitcode})!")
-        time.sleep(2)
+            if not p.is_alive() and not p.daemon and p.exitcode is not None:
+                logger.error(
+                    f"  ✗ Process {p.name} exited unexpectedly "
+                    f"(exitcode={p.exitcode}). "
+                    "Check logs above for the root cause."
+                )
+        time.sleep(5)
 
 
 if __name__ == '__main__':
