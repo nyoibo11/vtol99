@@ -46,6 +46,16 @@ logger = logging.getLogger(__name__)
 MAX_RESTARTS = 5
 RESTART_DELAY = 3.0  # detik sebelum restart
 
+def _run_with_sigint_ignored(target: Callable, *args):
+    """
+    Wrapper untuk menjalankan target function di child process.
+    Mengabaikan SIGINT (Ctrl+C) agar hanya parent process yang menangani shutdown,
+    mencegah traceback yang bising saat aplikasi dihentikan.
+    """
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    target(*args)
+
+
 
 @dataclass
 class ManagedProcess:
@@ -62,8 +72,8 @@ class ManagedProcess:
 
     def spawn(self) -> None:
         self.process = multiprocessing.Process(
-            target=self.target,
-            args=self.args,
+            target=_run_with_sigint_ignored,
+            args=(self.target,) + self.args,
             name=self.name,
             daemon=self.daemon,
         )
