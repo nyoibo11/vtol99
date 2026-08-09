@@ -32,14 +32,15 @@ class DroneNode:
     def __init__(
         self,
         command_queue: multiprocessing.Queue,
-        telemetry_queue: multiprocessing.Queue,
+        telemetry_queues: list,  # list[multiprocessing.Queue] — broadcast ke semua consumer
         stop_event: multiprocessing.Event | None = None,
     ):
-        self.command_queue  = command_queue
-        self.telemetry_queue = telemetry_queue
-        self.stop_event     = stop_event
-        self.master         = None
-        self.connected      = False
+        self.command_queue   = command_queue
+        # Selalu simpan sebagai list agar broadcast mudah
+        self.telemetry_queues = telemetry_queues if isinstance(telemetry_queues, list) else [telemetry_queues]
+        self.stop_event      = stop_event
+        self.master          = None
+        self.connected       = False
 
     # ── Connection ─────────────────────────────────────────────────────────────
     def connect(self) -> bool:
@@ -109,8 +110,11 @@ class DroneNode:
             data["pitch"] = msg.pitch
             data["yaw"]   = msg.yaw
 
-        if data and not self.telemetry_queue.full():
-            self.telemetry_queue.put(data)
+        if data:
+            # Broadcast ke semua queue (APIServer + AutonomyNode masing-masing dapat copy)
+            for q in self.telemetry_queues:
+                if not q.full():
+                    q.put(data)
 
     # ── Commands ───────────────────────────────────────────────────────────────
     def handle_commands(self):
@@ -186,8 +190,8 @@ class DroneNode:
 
 def run_drone_node(
     command_queue: multiprocessing.Queue,
-    telemetry_queue: multiprocessing.Queue,
+    telemetry_queues: list,  # list[multiprocessing.Queue]
     stop_event: multiprocessing.Event | None = None,
 ):
-    node = DroneNode(command_queue, telemetry_queue, stop_event)
+    node = DroneNode(command_queue, telemetry_queues, stop_event)
     node.run()
