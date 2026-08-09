@@ -12,11 +12,12 @@ class DroneNode:
     DroneNode runs in a separate process or thread.
     It manages the MAVLink connection to the PX4 flight controller.
     """
-    def __init__(self, command_queue: multiprocessing.Queue, telemetry_queue: multiprocessing.Queue):
+    def __init__(self, command_queue: multiprocessing.Queue, telemetry_queue: multiprocessing.Queue, stop_event: multiprocessing.Event | None = None):
         self.command_queue = command_queue
         self.telemetry_queue = telemetry_queue
         self.master = None
         self.running = False
+        self.stop_event = stop_event
 
     def connect(self):
         logger.info(f"Connecting to PX4 on {Config.MAVLINK_CONNECTION_STRING} at {Config.MAVLINK_BAUDRATE} baud...")
@@ -56,12 +57,19 @@ class DroneNode:
         cmd = self.command_queue.get()
         logger.info(f"Drone Node received command: {cmd}")
         
-        # Parse command and send via PyMAVLink
+        # Parse command and send via PyMAVLink (PX4 compatible)
         action = cmd.get('action')
         if action == 'ARM':
-            self.master.arducopter_arm()
+            # PX4 uses MAV_CMD_COMPONENT_ARM_DISARM, not arducopter_arm()
+            self.master.mav.command_long_send(
+                self.master.target_system, self.master.target_component,
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+                1, 0, 0, 0, 0, 0, 0)  # param1=1 = ARM
         elif action == 'DISARM':
-            self.master.arducopter_disarm()
+            self.master.mav.command_long_send(
+                self.master.target_system, self.master.target_component,
+                mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0,
+                0, 0, 0, 0, 0, 0, 0)  # param1=0 = DISARM
         elif action == 'TAKEOFF':
             altitude = cmd.get('altitude', Config.TAKEOFF_ALTITUDE)
             self.master.mav.command_long_send(
@@ -82,10 +90,13 @@ class DroneNode:
             return
 
         while self.running:
+            if self.stop_event and self.stop_event.is_set():
+                logger.info("Drone Node received stop signal. Exiting.")
+                break
             self.read_telemetry()
             self.handle_commands()
-            time.sleep(0.01) # 100Hz max loop rate
+            time.sleep(0.01)  # 100Hz max loop rate
 
-def run_drone_node(command_queue, telemetry_queue):
-    node = DroneNode(command_queue, telemetry_queue)
+def run_drone_node(command_queue: multiprocessing.Queue, telemetry_queue: multiprocessing.Queue, stop_event: multiprocessing.Event | None = None):
+    node = DroneNode(command_queue, telemetry_queue, stop_event)
     node.run()

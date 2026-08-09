@@ -1,19 +1,100 @@
-import json
 import logging
 import asyncio
 import multiprocessing
+from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+from aiortc import RTCPeerConnection, RTCSessionDescription
+from aiortc.contrib.media import MediaStreamTrack
 from av import VideoFrame
+import numpy as np
 import uvicorn
 from config.config import Config
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI()
+# ---------------------------------------------------------------
+# Global queues (injected via run_server_node before app starts)
+# ---------------------------------------------------------------
+_command_queue: multiprocessing.Queue | None = None
+_telemetry_queue: multiprocessing.Queue | None = None
+_frame_queue: multiprocessing.Queue | None = None
+pcs: set[RTCPeerConnection] = set()
+
+
+# ---------------------------------------------------------------
+# Pydantic Models
+# ---------------------------------------------------------------
+class CommandModel(BaseModel):
+    action: str
+    altitude: float | None = None
+
+
+class OfferModel(BaseModel):
+    sdp: str
+    type: str
+
+
+# ---------------------------------------------------------------
+# Custom WebRTC Video Track
+# Reads frames from VisionNode via multiprocessing.Queue
+# and streams them via WebRTC (aiortc 2.x compatible)
+# ---------------------------------------------------------------
+class VideoQueueTrack(MediaStreamTrack):
+    """
+    A video stream track that reads numpy frames from a multiprocessing
+    Queue (produced by VisionNode) and feeds them into the WebRTC pipeline.
+
+    Compatible with aiortc >= 2.0.0 and av >= 12.0.0 (Python 3.13 safe).
+    """
+    kind = "video"
+
+    def __init__(self, frame_queue: multiprocessing.Queue):
+        super().__init__()
+        self._frame_queue = frame_queue
+        self._timestamp = 0
+
+    async def recv(self) -> VideoFrame:
+        # Wait for a frame from the Vision process without blocking event loop
+        frame_array: np.ndarray | None = None
+        while frame_array is None:
+            if not self._frame_queue.empty():
+                frame_array = self._frame_queue.get_nowait()
+            else:
+                await asyncio.sleep(1.0 / Config.FPS)
+
+        # Build an av.VideoFrame from OpenCV BGR numpy array
+        video_frame = VideoFrame.from_ndarray(frame_array, format="bgr24")
+
+        # aiortc 2.x: pts / time_base must be set manually
+        self._timestamp += int(90000 / Config.FPS)  # 90kHz clock
+        video_frame.pts = self._timestamp
+        video_frame.time_base = "1/90000"
+        return video_frame
+
+
+# ---------------------------------------------------------------
+# FastAPI Application
+# ---------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # Startup
+    logger.info("API Server started")
+    yield
+    # Shutdown: close all peer connections gracefully
+    logger.info("Closing all WebRTC peer connections...")
+    coros = [pc.close() for pc in pcs]
+    await asyncio.gather(*coros)
+    pcs.clear()
+
+
+app = FastAPI(
+    title="VTOL Autonomous Backend",
+    version="1.0.0",
+    lifespan=lifespan
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -23,83 +104,65 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Global queues (injected in run_server_node)
-_command_queue = None
-_telemetry_queue = None
-_frame_queue = None
-pcs = set()
 
-class CommandModel(BaseModel):
-    action: str
-    altitude: float = None
+# ---------------------------------------------------------------
+# REST Endpoints
+# ---------------------------------------------------------------
+@app.get("/api/status")
+async def get_status():
+    return {"status": "online", "pcs_active": len(pcs)}
 
-class OfferModel(BaseModel):
-    sdp: str
-    type: str
-
-class VideoQueueTrack(VideoStreamTrack):
-    """
-    A video stream track that reads frames from a multiprocessing queue
-    and feeds them to WebRTC.
-    """
-    def __init__(self, frame_queue):
-        super().__init__()
-        self.frame_queue = frame_queue
-
-    async def recv(self):
-        pts, time_base = await self.next_timestamp()
-        
-        # Read from queue without blocking the asyncio event loop
-        # We loop until a frame is available, yielding to loop
-        frame = None
-        while frame is None:
-            if not self.frame_queue.empty():
-                frame = self.frame_queue.get_nowait()
-            else:
-                await asyncio.sleep(0.01)
-
-        # Convert numpy array (BGR from OpenCV) to av.VideoFrame
-        video_frame = VideoFrame.from_ndarray(frame, format="bgr24")
-        video_frame.pts = pts
-        video_frame.time_base = time_base
-        return video_frame
 
 @app.post("/api/command")
 async def send_command(cmd: CommandModel):
-    if _command_queue:
-        _command_queue.put(cmd.dict())
-        return {"status": "Command accepted"}
-    return {"status": "Error: Command queue not initialized"}
+    if _command_queue is None:
+        return JSONResponse({"status": "error", "detail": "Command queue not ready"}, status_code=503)
+    if _command_queue.full():
+        return JSONResponse({"status": "error", "detail": "Command queue is full"}, status_code=429)
+    _command_queue.put(cmd.model_dump())  # .model_dump() replaces .dict() in pydantic v2
+    return {"status": "accepted", "command": cmd.action}
 
+
+# ---------------------------------------------------------------
+# WebSocket Endpoint: Telemetry
+# ---------------------------------------------------------------
 @app.websocket("/ws/telemetry")
 async def websocket_telemetry(websocket: WebSocket):
     await websocket.accept()
+    logger.info(f"Telemetry WebSocket connected: {websocket.client}")
     try:
         while True:
-            # Poll the queue for new telemetry
             if _telemetry_queue and not _telemetry_queue.empty():
                 data = _telemetry_queue.get_nowait()
                 await websocket.send_json(data)
-            await asyncio.sleep(0.1) # Send at 10Hz
+            await asyncio.sleep(0.1)  # 10Hz broadcast
     except WebSocketDisconnect:
-        logger.info("Client disconnected from telemetry websocket")
+        logger.info(f"Telemetry WebSocket disconnected: {websocket.client}")
+    except Exception as e:
+        logger.error(f"WebSocket error: {e}")
 
+
+# ---------------------------------------------------------------
+# WebRTC Endpoint: Video Offer/Answer
+# ---------------------------------------------------------------
 @app.post("/webrtc/offer")
 async def webrtc_offer(offer: OfferModel):
     pc = RTCPeerConnection()
     pcs.add(pc)
 
-    @pc.on("iceconnectionstatechange")
-    async def on_iceconnectionstatechange():
-        logger.info(f"ICE connection state is {pc.iceConnectionState}")
-        if pc.iceConnectionState == "failed" or pc.iceConnectionState == "closed":
+    @pc.on("connectionstatechange")
+    async def on_connectionstatechange():
+        logger.info(f"WebRTC connection state: {pc.connectionState}")
+        if pc.connectionState in ("failed", "closed"):
+            await pc.close()
             pcs.discard(pc)
 
-    # Add the video track reading from the Vision process queue
-    pc.addTrack(VideoQueueTrack(_frame_queue))
+    # Attach live video track from Vision process
+    if _frame_queue is not None:
+        pc.addTrack(VideoQueueTrack(_frame_queue))
 
-    obj = RTCSessionDescription(sdp=offer.sdp, type=offer.type)
-    await pc.setRemoteDescription(obj)
+    remote_desc = RTCSessionDescription(sdp=offer.sdp, type=offer.type)
+    await pc.setRemoteDescription(remote_desc)
 
     answer = await pc.createAnswer()
     await pc.setLocalDescription(answer)
@@ -109,11 +172,26 @@ async def webrtc_offer(offer: OfferModel):
         "type": pc.localDescription.type
     })
 
-def run_server_node(command_queue, telemetry_queue, frame_queue):
+
+# ---------------------------------------------------------------
+# Process Entry Point
+# ---------------------------------------------------------------
+def run_server_node(
+    command_queue: multiprocessing.Queue,
+    telemetry_queue: multiprocessing.Queue,
+    frame_queue: multiprocessing.Queue
+):
     global _command_queue, _telemetry_queue, _frame_queue
     _command_queue = command_queue
     _telemetry_queue = telemetry_queue
     _frame_queue = frame_queue
-    
+
     logger.info(f"Starting API Server on {Config.API_HOST}:{Config.API_PORT}")
-    uvicorn.run(app, host=Config.API_HOST, port=Config.API_PORT, log_level="info")
+    uvicorn.run(
+        app,
+        host=Config.API_HOST,
+        port=Config.API_PORT,
+        log_level="info",
+        # Required for multiprocessing: uvicorn must not reload itself
+        reload=False,
+    )

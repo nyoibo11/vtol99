@@ -2,7 +2,6 @@ import cv2
 import time
 import logging
 import multiprocessing
-import numpy as np
 from config.config import Config
 from vision.object_detector import ObjectDetector
 
@@ -60,14 +59,19 @@ class VisionNode:
             # To avoid pickling large numpy arrays constantly, we encode to JPEG first, 
             # or just pass the raw bytes. We'll pass raw numpy for simplicity here, 
             # but in production, shared memory (multiprocessing.shared_memory) is better.
-            if not self.frame_queue.full():
-                self.frame_queue.put(frame)
+            # Drop old frame if queue is full to keep stream low-latency
+            if self.frame_queue.full():
+                try:
+                    self.frame_queue.get_nowait()  # discard stale frame
+                except Exception:
+                    pass
+            self.frame_queue.put(frame)
                 
             # Throttle to avoid burning CPU 100%
             time.sleep(1.0 / Config.FPS)
 
         cap.release()
 
-def run_vision_node(frame_queue, vision_data_queue):
+def run_vision_node(frame_queue: multiprocessing.Queue, vision_data_queue: multiprocessing.Queue):
     node = VisionNode(frame_queue, vision_data_queue)
     node.run()
