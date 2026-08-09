@@ -8,16 +8,19 @@ fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
 websockets>=13.0
 
-# --- WebRTC (aiortc 2.x is required for Python 3.13 support) ---
-# Before pip install, run:
-# sudo apt install -y ffmpeg libavformat-dev libavcodec-dev libavdevice-dev \
-#     libavutil-dev libavfilter-dev libswscale-dev libswresample-dev pkg-config
-aiortc>=2.0.0
+# --- WebRTC ---
+# aiortc 1.15.0 (latest) requires av>=9,<13. We pin av>=12 because
+# av 12.x is the first series with Python 3.13 / Cython 3 support.
+# System deps needed before pip install:
+#   sudo apt install -y ffmpeg libavformat-dev libavcodec-dev libavdevice-dev \
+#       libavutil-dev libavfilter-dev libswscale-dev libswresample-dev pkg-config
+av>=12.0.0,<13.0.0
+aiortc==1.15.0
 
-# --- Drone Flight Controller (PX4 via MAVLink, pure Python - no compile needed) ---
+# --- Drone Flight Controller (PX4 via MAVLink, pure Python) ---
 pymavlink>=2.4.41
 
-# --- Vision (headless = no GUI deps needed, Python 3.13 wheel available) ---
+# --- Vision (headless = no GUI deps, Python 3.13 wheel available) ---
 opencv-python-headless>=4.10.0.84
 
 # --- Core Numerics (numpy 2.x required for Python 3.13) ---

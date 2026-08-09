@@ -6,10 +6,9 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from aiortc import RTCPeerConnection, RTCSessionDescription
-from aiortc.contrib.media import MediaStreamTrack
+# aiortc 1.x API: VideoStreamTrack is the correct base class
+from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from av import VideoFrame
-import numpy as np
 import uvicorn
 from config.config import Config
 
@@ -38,49 +37,45 @@ class OfferModel(BaseModel):
 
 
 # ---------------------------------------------------------------
-# Custom WebRTC Video Track
+# Custom WebRTC Video Track (aiortc 1.x compatible)
 # Reads frames from VisionNode via multiprocessing.Queue
-# and streams them via WebRTC (aiortc 2.x compatible)
 # ---------------------------------------------------------------
-class VideoQueueTrack(MediaStreamTrack):
+class VideoQueueTrack(VideoStreamTrack):
     """
     A video stream track that reads numpy frames from a multiprocessing
     Queue (produced by VisionNode) and feeds them into the WebRTC pipeline.
 
-    Compatible with aiortc >= 2.0.0 and av >= 12.0.0 (Python 3.13 safe).
+    Compatible with aiortc 1.15.0 + av 12.x (Python 3.13 safe).
     """
-    kind = "video"
 
     def __init__(self, frame_queue: multiprocessing.Queue):
         super().__init__()
         self._frame_queue = frame_queue
-        self._timestamp = 0
 
     async def recv(self) -> VideoFrame:
+        # aiortc 1.x: next_timestamp() handles pts/time_base automatically
+        pts, time_base = await self.next_timestamp()
+
         # Wait for a frame from the Vision process without blocking event loop
-        frame_array: np.ndarray | None = None
+        frame_array = None
         while frame_array is None:
             if not self._frame_queue.empty():
                 frame_array = self._frame_queue.get_nowait()
             else:
                 await asyncio.sleep(1.0 / Config.FPS)
 
-        # Build an av.VideoFrame from OpenCV BGR numpy array
+        # Build av.VideoFrame from OpenCV BGR numpy array (av 12.x compatible)
         video_frame = VideoFrame.from_ndarray(frame_array, format="bgr24")
-
-        # aiortc 2.x: pts / time_base must be set manually
-        self._timestamp += int(90000 / Config.FPS)  # 90kHz clock
-        video_frame.pts = self._timestamp
-        video_frame.time_base = "1/90000"
+        video_frame.pts = pts
+        video_frame.time_base = time_base
         return video_frame
 
 
 # ---------------------------------------------------------------
-# FastAPI Application
+# FastAPI Application (lifespan replaces deprecated on_event)
 # ---------------------------------------------------------------
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     logger.info("API Server started")
     yield
     # Shutdown: close all peer connections gracefully
@@ -119,7 +114,8 @@ async def send_command(cmd: CommandModel):
         return JSONResponse({"status": "error", "detail": "Command queue not ready"}, status_code=503)
     if _command_queue.full():
         return JSONResponse({"status": "error", "detail": "Command queue is full"}, status_code=429)
-    _command_queue.put(cmd.model_dump())  # .model_dump() replaces .dict() in pydantic v2
+    # pydantic v2: .model_dump() replaces deprecated .dict()
+    _command_queue.put(cmd.model_dump())
     return {"status": "accepted", "command": cmd.action}
 
 
@@ -192,6 +188,5 @@ def run_server_node(
         host=Config.API_HOST,
         port=Config.API_PORT,
         log_level="info",
-        # Required for multiprocessing: uvicorn must not reload itself
-        reload=False,
+        reload=False,  # Must be False when running inside multiprocessing.Process
     )
