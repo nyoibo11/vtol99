@@ -1,8 +1,12 @@
 fastapi==0.110.0
 uvicorn[standard]==0.29.0
 websockets==12.0
+# aiortc requires PyAV (av). Install FFmpeg dev libs first:
+# sudo apt install -y ffmpeg libavformat-dev libavcodec-dev libavdevice-dev \
+#     libavutil-dev libavfilter-dev libswscale-dev libswresample-dev pkg-config
+av==10.0.0
 aiortc==1.8.0
 pymavlink==2.4.41
-opencv-python==4.9.0.80
+opencv-python-headless==4.9.0.80
 numpy==1.26.4
 pydantic==2.6.4
